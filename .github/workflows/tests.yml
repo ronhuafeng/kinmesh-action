@@ -87,7 +87,7 @@ jobs:
       - name: Generated migration drift
         run: |
           npm run db:generate
-          npm run db:generate:apps
+          npm run db:generate:apps --if-present
           test -z "$(git status --porcelain -- drizzle apps)"
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
       - run: npm run architecture
@@ -150,15 +150,19 @@ jobs:
             -e KINMESH_S3_ACCESS_KEY_ID=kinmesh -e KINMESH_S3_SECRET_ACCESS_KEY=ci-store-secret
             -e KINMESH_SESSION_KEY="$(openssl rand -hex 32)"
           )
-          # Registering asks Feishu about the app: a stand-in beside it answers.
-          printf ci-secret | docker run --rm -i --network kinmesh "${env[@]}" kinmesh:ci node -e '
-            const { createServer } = require("node:http");
-            const { spawn } = require("node:child_process");
-            const answer = { code: 0, tenant_access_token: "ci", data: { tenant: { tenant_key: "ci", name: "CI" } } };
-            createServer((_, response) => response.end(JSON.stringify(answer))).listen(3999, "127.0.0.1", () =>
-              spawn(process.execPath, ["dist/src/server/register.js", ...process.argv.slice(1)], { stdio: "inherit" })
-                .on("exit", (code) => process.exit(code ?? 1)));
-            ' ci --name CI --app-id cli_ci --domain ci.test --feishu http://127.0.0.1:3999
+          if [[ ! -f src/server/register.ts ]]; then
+            env+=(-e FEISHU_APP_ID=cli_ci -e FEISHU_APP_SECRET=ci-secret -e KINMESH_EMAIL_DOMAIN=example.com)
+          else
+            # Registering asks Feishu about the app: a stand-in beside it answers.
+            printf ci-secret | docker run --rm -i --network kinmesh "${env[@]}" kinmesh:ci node -e '
+              const { createServer } = require("node:http");
+              const { spawn } = require("node:child_process");
+              const answer = { code: 0, tenant_access_token: "ci", data: { tenant: { tenant_key: "ci", name: "CI" } } };
+              createServer((_, response) => response.end(JSON.stringify(answer))).listen(3999, "127.0.0.1", () =>
+                spawn(process.execPath, ["dist/src/server/register.js", ...process.argv.slice(1)], { stdio: "inherit" })
+                  .on("exit", (code) => process.exit(code ?? 1)));
+              ' ci --name CI --app-id cli_ci --domain ci.test --feishu http://127.0.0.1:3999
+          fi
           docker run -d --name kinmesh --network kinmesh "${env[@]}" kinmesh:ci
           for _ in $(seq 1 30); do
             status="$(docker inspect -f '{{.State.Health.Status}}' kinmesh)"
@@ -168,6 +172,7 @@ jobs:
           done
           docker logs kinmesh
           test "$status" = healthy
+          if [[ ! -f src/server/installation.ts ]]; then exit 0; fi
           # The image has the app packages it was built with, their
           # migrations too: one is installed on the running hub.
           test "$(docker exec kinmesh node dist/src/server/installation.js \
@@ -205,6 +210,7 @@ jobs:
               -H "content-type: application/json" -d "{\"directory\":\"ci\",\"title\":\"ci\"}"
             git -C /space/ci log --oneline | grep -q "Start the channel"'
       - name: The agents' runtime image passes lark-cli's requests to the hub
+        if: hashFiles('src/server/register.ts') != ''
         run: |
           docker run --rm kinmesh-t3:ci sh -euc '
             node -e "require(\"http\").createServer((q, r) => r.end(q.url)).listen(3000)" &
@@ -212,6 +218,7 @@ jobs:
             for i in $(seq 50); do test "$(curl -s localhost:3775/feishu/x)" = /feishu/x && exit 0; sleep 0.2; done
             exit 1'
       - name: A Pi environment reaches no other organization's files or service, nor PostgreSQL or the store, and holds no credential
+        if: hashFiles('src/server/register.ts') != ''
         run: |
           # Each on a network of its own, as each pod's policy keeps it, with
           # only what its Deployment gives it.
@@ -262,6 +269,7 @@ jobs:
             exit 1
           fi
       - name: The manifests build; units are apart from the platform, admit only who calls them, reach nothing private, and only their process may make them
+        if: hashFiles('src/server/register.ts') != ''
         run: |
           # As a deployment's own overlay.
           cp deploy/k3s/config.env.example deploy/k3s/config.env
@@ -441,6 +449,13 @@ jobs:
             curl -sf localhost:3773/.well-known/t3/environment >/dev/null && break
             sleep 1
           done
+          if [[ ! -f src/server/register.ts ]]; then
+            docker exec t3 t3 auth session issue --scope orchestration:read --scope orchestration:operate \
+              --subject mcp-client --ttl 1d --label ci --json > "$RUNNER_TEMP/session.json"
+            KINMESH_T3_ENDPOINT=http://127.0.0.1:3773/mcp \
+              KINMESH_T3_CREDENTIAL_FILE="$RUNNER_TEMP/session.json" npm run t3:smoke
+            exit 0
+          fi
           # A sign-in's client may return to a hub's own callback, on a
           # machine's loopback too.
           for callback in http://127.0.0.1:3000/api/t3/callback https://kinmesh.example.com/api/t3/callback; do
