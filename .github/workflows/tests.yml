@@ -1,0 +1,455 @@
+name: Kinmesh CI
+run-name: Kinmesh ${{ inputs.source }}
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Exact Kinmesh commit to test
+        type: string
+        required: true
+      head:
+        description: Kinmesh commit for status reports
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: kinmesh-${{ inputs.source }}
+  cancel-in-progress: true
+jobs:
+  validate:
+    if: github.actor_id == '490285' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require immutable revisions
+        env:
+          SOURCE: ${{ inputs.source }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+  foundation:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ronhuafeng/kinmesh
+          ref: ${{ inputs.source }}
+          token: ${{ secrets.KINMESH_READ || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci
+      - id: build
+        run: npm run build
+      # Each check below runs whatever the others found, so one failure
+      # never hides another. The build compiles only what ships; this checks
+      # the tests and scripts too.
+      - run: npm run typecheck
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - run: npm run lint
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - name: Stylesheets take colour, type, corners, space, shadows and motion from the tokens
+        run: npm run lint:css
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - name: The stylesheet's tokens and DESIGN.md match tokens/
+        run: npm run design:check
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - run: npm run format:check
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - name: Unit, persistence and HTTP tests
+        run: npm test
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - name: Generated migration drift
+        run: |
+          npm run db:generate
+          npm run db:generate:apps
+          test -z "$(git status --porcelain -- drizzle apps)"
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - run: npm run architecture
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+      - run: npm audit --omit=dev
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+  chromium:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ronhuafeng/kinmesh
+          ref: ${{ inputs.source }}
+          token: ${{ secrets.KINMESH_READ || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - name: Real Chromium against Kinmesh; native T3 DTO cases remain fixtures
+        run: npm run test:browser
+  image:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ronhuafeng/kinmesh
+          ref: ${{ inputs.source }}
+          token: ${{ secrets.KINMESH_READ || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci
+      - name: Build the image (publishing is a separate, deliberate step)
+        run: docker build -t kinmesh:ci .
+      - name: The container is healthy against a fresh database and file store
+        run: |
+          docker network create kinmesh
+          docker run -d --name postgres --network kinmesh \
+            -e POSTGRES_USER=kinmesh -e POSTGRES_PASSWORD=ci-database-secret -e POSTGRES_DB=kinmesh \
+            postgres:17-alpine
+          docker run -d --name silo --network kinmesh \
+            -e MINIO_ROOT_USER=kinmesh -e MINIO_ROOT_PASSWORD=ci-store-secret \
+            pgsty/silo:RELEASE.2026-11-12T00-00-00Z server /data
+          # Over TCP: the image's first-run server listens on its socket only.
+          until docker exec postgres pg_isready -h 127.0.0.1 -U kinmesh -d kinmesh; do sleep 1; done
+          until docker exec silo curl -sf http://127.0.0.1:9000/minio/health/ready; do sleep 1; done
+          env=(
+            -e KINMESH_DATABASE_URL=postgres://kinmesh:ci-database-secret@postgres:5432/kinmesh
+            -e KINMESH_S3_ENDPOINT=http://silo:9000
+            -e KINMESH_S3_ACCESS_KEY_ID=kinmesh -e KINMESH_S3_SECRET_ACCESS_KEY=ci-store-secret
+            -e KINMESH_SESSION_KEY="$(openssl rand -hex 32)"
+          )
+          # Registering asks Feishu about the app: a stand-in beside it answers.
+          printf ci-secret | docker run --rm -i --network kinmesh "${env[@]}" kinmesh:ci node -e '
+            const { createServer } = require("node:http");
+            const { spawn } = require("node:child_process");
+            const answer = { code: 0, tenant_access_token: "ci", data: { tenant: { tenant_key: "ci", name: "CI" } } };
+            createServer((_, response) => response.end(JSON.stringify(answer))).listen(3999, "127.0.0.1", () =>
+              spawn(process.execPath, ["dist/src/server/register.js", ...process.argv.slice(1)], { stdio: "inherit" })
+                .on("exit", (code) => process.exit(code ?? 1)));
+            ' ci --name CI --app-id cli_ci --domain ci.test --feishu http://127.0.0.1:3999
+          docker run -d --name kinmesh --network kinmesh "${env[@]}" kinmesh:ci
+          for _ in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' kinmesh)"
+            [ "$status" = healthy ] && break
+            [ "$status" = unhealthy ] && break
+            sleep 2
+          done
+          docker logs kinmesh
+          test "$status" = healthy
+          # The image has the app packages it was built with, their
+          # migrations too: one is installed on the running hub.
+          test "$(docker exec kinmesh node dist/src/server/installation.js \
+            register notes --app notes --organization ci)" = "notes open"
+      - name: It runs as a non-root user and carries no tests, secrets or source maps
+        run: |
+          test "$(docker exec kinmesh id -u)" != 0
+          docker exec kinmesh sh -c 'test ! -e /app/tests && test ! -e /app/.env && test -z "$(find /app/dist -name "*.map" -o -name "*.ts")"'
+      - name: The agents' runtime image runs T3 and its coding agents as a non-root user
+        run: |
+          docker build -t kinmesh-t3:ci deploy/t3
+          docker run --rm kinmesh-t3:ci sh -euc '
+            test "$(id -u)" != 0
+            node /opt/kinmesh/agents.ts
+            t3 --version && pi --version && codex --version && claude --version
+            "$(find /opt/t3/runtime -path "*/bin/cursorsandbox" | head -1)" --help >/dev/null'
+      - name: A coding agent upgraded in the home folder stays; one older than the image's is replaced
+        run: |
+          docker run --rm kinmesh-t3:ci sh -euc '
+            pi=~/.local/lib/node_modules/@earendil-works/pi-coding-agent/package.json
+            version() { node -e "const f=process.argv[1],p=require(f);p.version=process.argv[2];require(\"fs\").writeFileSync(f,JSON.stringify(p))" "$pi" "$1"; }
+            node /opt/kinmesh/agents.ts
+            version 99.0.0
+            node /opt/kinmesh/agents.ts | grep -q "pi-coding-agent 99.0.0 kept"
+            version 0.0.1
+            node /opt/kinmesh/agents.ts | grep -q "pi-coding-agent .* installed over 0.0.1"
+            pi --version'
+      - name: The agents' runtime image starts the space provisioner and answers with a T3 project
+        run: |
+          docker run --rm kinmesh-t3:ci sh -euc '
+            echo ci-space > /tmp/token
+            KINMESH_SPACE_DIR=/space KINMESH_SPACE_TOKEN_FILE=/tmp/token node /opt/kinmesh/space.ts &
+            for i in $(seq 50); do curl -s localhost:3774 >/dev/null && break; sleep 0.2; done
+            curl -sf -X POST localhost:3774/projects -H "authorization: Bearer $(cat /tmp/token)" \
+              -H "content-type: application/json" -d "{\"directory\":\"ci\",\"title\":\"ci\"}"
+            git -C /space/ci log --oneline | grep -q "Start the channel"'
+      - name: The agents' runtime image passes lark-cli's requests to the hub
+        run: |
+          docker run --rm kinmesh-t3:ci sh -euc '
+            node -e "require(\"http\").createServer((q, r) => r.end(q.url)).listen(3000)" &
+            KINMESH_ORIGIN=http://127.0.0.1:3000 node /opt/kinmesh/feishu-forwarder.ts &
+            for i in $(seq 50); do test "$(curl -s localhost:3775/feishu/x)" = /feishu/x && exit 0; sleep 0.2; done
+            exit 1'
+      - name: A Pi environment reaches no other organization's files or service, nor PostgreSQL or the store, and holds no credential
+        run: |
+          # Each on a network of its own, as each pod's policy keeps it, with
+          # only what its Deployment gives it.
+          for org in a b; do
+            openssl rand -hex 32 > "$RUNNER_TEMP/token-$org"
+            chmod 644 "$RUNNER_TEMP/token-$org"
+            docker network create --internal "env-$org"
+            docker run -d --name "env-$org" --network "env-$org" \
+              -e KINMESH_ENVIRONMENT_HOST=0.0.0.0 \
+              -e KINMESH_ENVIRONMENT_TOKEN_FILE=/run/environment/token \
+              -v "$RUNNER_TEMP/token-$org:/run/environment/token:ro" \
+              kinmesh-t3:ci node /opt/kinmesh/environment.ts
+          done
+          for org in a b; do
+            for _ in $(seq 50); do docker exec "env-$org" curl -s localhost:3776 >/dev/null && break; sleep 0.2; done
+          done
+          docker exec env-b sh -c 'echo b > /space/b-only'
+          # A command of A's tools, through A's /exec as the runner sends
+          # it: its exit code.
+          in_a() {
+            jq -n --arg command "$1" '{file: "bash", args: ["-c", $command], cwd: "/space"}' |
+              docker exec -i env-a sh -c 'curl -sS -X POST localhost:3776/exec -H "authorization: Bearer $(cat /run/environment/token)" --data-binary @-' |
+              jq -r 'select(has("exitCode")) | .exitCode'
+          }
+          reaches() { echo "timeout 3 bash -c '</dev/tcp/$1/$2'"; }
+          ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
+          test "$(in_a "$(reaches 127.0.0.1 3776)")" = 0
+          test "$(in_a 'test ! -e /space/b-only')" = 0
+          # Unreachable: a command that ran and failed, never no answer.
+          for target in "$(ip env-b) 3776" "$(ip postgres) 5432" "$(ip silo) 9000"; do
+            grep -qxE '[1-9][0-9]*' <<<"$(in_a "$(reaches $target)")"
+          done
+          # A answers its own token and refuses B's.
+          bearer() { printf 'authorization: Bearer %s\n' "$(cat "$RUNNER_TEMP/token-$1")"; }
+          test "$(bearer a | docker exec -i env-a curl -s -o /dev/null -w '%{http_code}' -H @- localhost:3776/health)" = 200
+          test "$(bearer b | docker exec -i env-a curl -s -o /dev/null -w '%{http_code}' -H @- localhost:3776/health)" = 401
+          # Whether any of the lines on stdin is in A's environment or files.
+          found() {
+            docker exec -i -u 0 env-a sh -c 'patterns="$(cat)"
+              env | grep -qF -e "$patterns" && exit 0
+              grep -rlF -e "$patterns" $(ls -d /* | grep -vxE "/(proc|sys|dev)") && exit 0
+              exit 1'
+          }
+          # The scan finds what is there: A's own token.
+          cat "$RUNNER_TEMP/token-a" | found
+          # The database's and the store's passwords, and B's token, are not.
+          if printf '%s\n' ci-database-secret ci-store-secret "$(cat "$RUNNER_TEMP/token-b")" | found; then
+            exit 1
+          fi
+      - name: The manifests build; units are apart from the platform, admit only who calls them, reach nothing private, and only their process may make them
+        run: |
+          # As a deployment's own overlay.
+          cp deploy/k3s/config.env.example deploy/k3s/config.env
+          cp deploy/k3s/secrets.env.example deploy/k3s/secrets.env
+          kubectl kustomize deploy/k3s > "$RUNNER_TEMP/rendered.yaml"
+          same() { diff <(jq -S . <<<"$1") <(jq -S .); }
+          all() { yq -o json -I 0 "$1" "$RUNNER_TEMP/rendered.yaml" | jq -s "$2"; }
+          of() { all "select(.kind == \"$1\" and .metadata.namespace == \"$2\" and .metadata.name == \"$3\")" ".[] | $4"; }
+          # What is in the units' namespace, all of it: no unit, and no Secret.
+          same "$(all 'select(.metadata.namespace == "kinmesh-units")' 'map(.kind + " " + .metadata.name) | sort')" <<'EOF'
+          ["NetworkPolicy default-deny", "NetworkPolicy pi-environment", "NetworkPolicy t3", "Role units", "RoleBinding units"]
+          EOF
+          same "$(all 'select(.kind == "Namespace")' 'map({(.metadata.name): .metadata.labels}) | add')" <<'EOF'
+          {
+            "kinmesh": { "pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/warn": "restricted" },
+            "kinmesh-units": { "pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/warn": "restricted" }
+          }
+          EOF
+          # Everything else is the platform's.
+          same "$(all 'select(.kind != "Namespace")' 'map(.metadata.namespace) | unique')" <<<'["kinmesh", "kinmesh-units"]'
+          same "$(of NetworkPolicy kinmesh-units default-deny .spec)" <<'EOF'
+          { "podSelector": {}, "policyTypes": ["Ingress", "Egress"] }
+          EOF
+          # One peer: the runner's pods of the platform's namespace, not
+          # either's.
+          same "$(of NetworkPolicy kinmesh-units pi-environment .spec)" <<'EOF'
+          {
+            "podSelector": { "matchLabels": { "app": "pi-environment" } },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [
+              { "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kinmesh" } },
+                           "podSelector": { "matchLabels": { "app": "runner" } } }],
+                "ports": [{ "port": 3776, "protocol": "TCP" }] }
+            ],
+            "egress": [
+              { "to": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                         "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } } }],
+                "ports": [{ "port": 53, "protocol": "UDP" }, { "port": 53, "protocol": "TCP" }] },
+              { "to": [{ "ipBlock": { "cidr": "0.0.0.0/0", "except": [
+                "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"
+              ] } }] }
+            ]
+          }
+          EOF
+          # People and the hub reach a T3 by the ingress controller, and the
+          # hub's pods of the platform's namespace the provisioner beside it.
+          same "$(of NetworkPolicy kinmesh-units t3 .spec)" <<'EOF'
+          {
+            "podSelector": { "matchLabels": { "app": "t3" } },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": [
+              { "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                           "podSelector": { "matchLabels": { "app.kubernetes.io/name": "traefik" } } }],
+                "ports": [{ "port": 3773, "protocol": "TCP" }] },
+              { "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kinmesh" } },
+                           "podSelector": { "matchLabels": { "app": "hub" } } }],
+                "ports": [{ "port": 3774, "protocol": "TCP" }] }
+            ],
+            "egress": [
+              { "to": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                         "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } } }],
+                "ports": [{ "port": 53, "protocol": "UDP" }, { "port": 53, "protocol": "TCP" }] },
+              { "to": [{ "ipBlock": { "cidr": "0.0.0.0/0", "except": [
+                "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"
+              ] } }] }
+            ]
+          }
+          EOF
+          # The units process's rights: these Roles, bound to its account
+          # alone, and no other binding of it.
+          same "$(of Role kinmesh-units units .rules)" <<'EOF'
+          [
+            { "apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "create", "patch"] },
+            { "apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["patch"] },
+            { "apiGroups": [""], "resources": ["services", "secrets"], "verbs": ["create", "patch"] },
+            { "apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": ["get", "create"] },
+            { "apiGroups": ["networking.k8s.io"], "resources": ["ingresses"], "verbs": ["create", "patch"] }
+          ]
+          EOF
+          same "$(of Role kinmesh unit-templates .rules)" <<'EOF'
+          [
+            { "apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["unit-pi-environment", "unit-t3"], "verbs": ["get"] },
+            { "apiGroups": ["networking.k8s.io"], "resources": ["ingresses"], "resourceNames": ["unit-t3"], "verbs": ["get"] }
+          ]
+          EOF
+          same "$(all 'select(.kind == "RoleBinding" or .kind == "ClusterRoleBinding")' \
+            'map(select(any(.subjects[]; .name == "units")) | {kind, in: .metadata.namespace, role: .roleRef.name, subjects}) | sort_by(.role)')" <<'EOF'
+          [
+            { "kind": "RoleBinding", "in": "kinmesh", "role": "unit-templates",
+              "subjects": [{ "kind": "ServiceAccount", "name": "units", "namespace": "kinmesh" }] },
+            { "kind": "RoleBinding", "in": "kinmesh-units", "role": "units",
+              "subjects": [{ "kind": "ServiceAccount", "name": "units", "namespace": "kinmesh" }] }
+          ]
+          EOF
+          # No other pod has a Kubernetes identity: the hub, the runner and the
+          # units have none. The Pi environments' key is the runner's and the
+          # T3s' the hub's, never the other's.
+          same "$(all 'select(.kind == "Deployment")' '
+              def holds($key): map(select(any(.spec.template.spec.containers[].env[]?; .valueFrom.secretKeyRef.key == $key)) | .metadata.name) | sort;
+              {
+                identity: map(select(.spec.template.spec | .serviceAccountName != null or .automountServiceAccountToken != false
+                  or any(.volumes[]?.projected.sources[]?; .serviceAccountToken != null)) | .metadata.name),
+                pi: holds("KINMESH_PI_UNITS_KEY"),
+                t3: holds("KINMESH_T3_UNITS_KEY")
+              }')" <<<'{ "identity": ["units"], "pi": ["runner", "units"], "t3": ["hub", "units"] }'
+          # What a Pi environment is made from runs nothing itself. Its pod is
+          # given its variables, its volume and its own token, and nothing
+          # else: no Secret's variables, Service addresses or API token.
+          same "$(of Deployment kinmesh unit-pi-environment '{ replicas: .spec.replicas } + (.spec.template.spec | {
+              automountServiceAccountToken, enableServiceLinks,
+              given: [(.initContainers + .containers)[] | {env: [.env[]?.name], envFrom}],
+              volumes: [.volumes[] | {name, size: .ephemeral.volumeClaimTemplate.spec.resources.requests.storage, secret: .secret.secretName, items: .secret.items}]
+            })')" <<'EOF'
+          {
+            "replicas": 0,
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "given": [
+              { "env": [], "envFrom": null },
+              { "env": ["KINMESH_ENVIRONMENT_HOST", "KINMESH_ENVIRONMENT_TOKEN_FILE"], "envFrom": null }
+            ],
+            "volumes": [
+              { "name": "data", "size": "20Gi", "secret": null, "items": null },
+              { "name": "token", "size": null, "secret": "unit-pi-environment", "items": [{ "key": "token", "path": "token" }] }
+            ]
+          }
+          EOF
+          # What a T3 is made from, the same way. Its Secret gives the agents'
+          # container an operator's model key alone, and the token to the
+          # provisioner's container alone.
+          same "$(of Deployment kinmesh unit-t3 '{ replicas: .spec.replicas } + (.spec.template.spec | {
+              automountServiceAccountToken, enableServiceLinks,
+              given: [(.initContainers + .containers)[] | {name, envFrom,
+                secrets: [.env[]?.valueFrom.secretKeyRef | values],
+                token: any(.volumeMounts[]?; .name == "space-token")}],
+              volumes: [.volumes[] | {name, size: .ephemeral.volumeClaimTemplate.spec.resources.requests.storage, secret: .secret.secretName, items: .secret.items}]
+            })')" <<'EOF'
+          {
+            "replicas": 0,
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "given": [
+              { "name": "owner", "envFrom": null, "secrets": [], "token": false },
+              { "name": "t3-folders", "envFrom": null, "secrets": [], "token": false },
+              { "name": "t3", "envFrom": null, "secrets": [{ "name": "unit-t3", "key": "AGENCY_RELAY_API_KEY", "optional": true }], "token": false },
+              { "name": "space", "envFrom": null, "secrets": [], "token": true },
+              { "name": "feishu-forwarder", "envFrom": null, "secrets": [], "token": false }
+            ],
+            "volumes": [
+              { "name": "data", "size": "100Gi", "secret": null, "items": null },
+              { "name": "space-token", "size": null, "secret": "unit-t3", "items": [{ "key": "token", "path": "token" }] }
+            ]
+          }
+          EOF
+          # The provisioner's container, which has the token, finds no
+          # program where agents write.
+          same "$(of Deployment kinmesh unit-t3 '.spec.template.spec.containers[] | select(.name == "space")
+            | .env[] | select(.name == "PATH") | .value | split(":") | map(select(startswith("/home")))')" <<<'[]'
+          # Its Ingress leads nowhere.
+          same "$(of Ingress kinmesh unit-t3 '.spec | {rules, defaultBackend}')" <<'EOF'
+          { "rules": [{ "host": "unit-t3.invalid" }], "defaultBackend": null }
+          EOF
+          images() { of Deployment kinmesh "$1" '.spec.template.spec | [(.initContainers // []) + .containers | .[].image] | unique'; }
+          image() { sed -n "s/^$1=//p" deploy/k3s/config.env | jq -R '[.]'; }
+          for name in unit-pi-environment unit-t3; do
+            same "$(images "$name")" <<<"$(image KINMESH_T3_IMAGE)"
+          done
+          for name in hub runner; do
+            same "$(images "$name")" <<<"$(image KINMESH_IMAGE)"
+          done
+          # The units process keeps the units' image on the node too.
+          same "$(images units)" <<<"$( (image KINMESH_IMAGE; image KINMESH_T3_IMAGE) | jq -s 'add | unique')"
+      - name: Kinmesh reads the image's T3 as a run would find it (tools, schemas, environment)
+        run: |
+          docker run -d --name t3 -p 127.0.0.1:3773:3773 kinmesh-t3:ci
+          for _ in $(seq 90); do
+            curl -sf localhost:3773/.well-known/t3/environment >/dev/null && break
+            sleep 1
+          done
+          # A sign-in's client may return to a hub's own callback, on a
+          # machine's loopback too.
+          for callback in http://127.0.0.1:3000/api/t3/callback https://kinmesh.example.com/api/t3/callback; do
+            jq -n --arg callback "$callback" '{client_name: "ci", redirect_uris: [$callback],
+                grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none"}' |
+              curl -sSf -H 'content-type: application/json' --data-binary @- \
+                "$(curl -sSf localhost:3773/.well-known/oauth-authorization-server | jq -r .registration_endpoint)" |
+              jq -e --arg callback "$callback" '.redirect_uris == [$callback]' >/dev/null
+          done
+          # The hub's own sessions, from the provisioner beside T3: asked for
+          # with the one in use, only those before it are revoked.
+          docker exec t3 sh -c 'echo ci-space > /tmp/token'
+          docker exec -d -e KINMESH_SPACE_TOKEN_FILE=/tmp/token t3 node /opt/kinmesh/space.ts
+          for _ in $(seq 50); do docker exec t3 curl -s localhost:3774 >/dev/null && break; sleep 0.2; done
+          session() {
+            docker exec t3 curl -sSf -X POST localhost:3774/session -H 'authorization: Bearer ci-space' \
+              -H 'content-type: application/json' -d "$1" > "$RUNNER_TEMP/session-$2.json"
+          }
+          in_use() { jq -c '{inUse: .sessionId}' "$RUNNER_TEMP/session-$1.json"; }
+          session '{}' 1
+          session "$(in_use 1)" 2
+          session "$(in_use 2)" 3
+          for n in 2 3; do
+            KINMESH_T3_ENDPOINT=http://127.0.0.1:3773/mcp \
+              KINMESH_T3_CREDENTIAL_FILE="$RUNNER_TEMP/session-$n.json" npm run t3:smoke
+          done
+          test "$(jq -r '"authorization: Bearer " + .token' "$RUNNER_TEMP/session-1.json" |
+            curl -s -o /dev/null -w '%{http_code}' -X POST -H @- -H 'content-type: application/json' \
+              -H 'accept: application/json, text/event-stream' -d '{}' localhost:3773/mcp)" = 401
+      - if: failure()
+        run: docker logs t3 2>&1 | tail -50 || true
+      - if: always()
+        run: docker rm -f kinmesh postgres silo t3 env-a env-b || true
