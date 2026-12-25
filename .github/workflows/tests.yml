@@ -50,9 +50,6 @@ jobs:
           done
   foundation:
     needs: validate
-    defaults:
-      run:
-        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -99,9 +96,6 @@ jobs:
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
   chromium:
     needs: validate
-    defaults:
-      run:
-        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -122,9 +116,6 @@ jobs:
         run: npm run test:browser
   image:
     needs: validate
-    defaults:
-      run:
-        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
