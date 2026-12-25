@@ -13,7 +13,7 @@ on:
         required: true
 permissions: {}
 concurrency:
-  group: kinmesh-${{ inputs.source }}
+  group: kinmesh-${{ inputs.head }}
   cancel-in-progress: true
 jobs:
   validate:
@@ -27,8 +27,32 @@ jobs:
         run: |
           [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - name: Confirm the tested merge contains the status target
+        env:
+          GH_TOKEN: ${{ secrets.KINMESH_READ }}
+          SOURCE: ${{ inputs.source }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: |
+          gh api "repos/ronhuafeng/kinmesh/git/commits/$SOURCE" |
+            jq -e --arg head "$HEAD_SHA" --arg source "$SOURCE" '
+              .sha == $source and
+              (.sha == $head or (.parents | length == 2 and .[1].sha == $head))
+            ' >/dev/null
+      - name: Mark both checks pending
+        env:
+          GH_TOKEN: ${{ secrets.KINMESH_STATUS }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: |
+          for job in foundation chromium; do
+            gh api --silent "repos/ronhuafeng/kinmesh/statuses/$HEAD_SHA" \
+              -f context="kinmesh-action/$job" -f state=pending \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          done
   foundation:
     needs: validate
+    defaults:
+      run:
+        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -36,7 +60,7 @@ jobs:
         with:
           repository: ronhuafeng/kinmesh
           ref: ${{ inputs.source }}
-          token: ${{ secrets.KINMESH_READ || github.token }}
+          token: ${{ secrets.KINMESH_READ }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -75,6 +99,9 @@ jobs:
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
   chromium:
     needs: validate
+    defaults:
+      run:
+        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -82,7 +109,7 @@ jobs:
         with:
           repository: ronhuafeng/kinmesh
           ref: ${{ inputs.source }}
-          token: ${{ secrets.KINMESH_READ || github.token }}
+          token: ${{ secrets.KINMESH_READ }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -95,6 +122,9 @@ jobs:
         run: npm run test:browser
   image:
     needs: validate
+    defaults:
+      run:
+        shell: bash -c "exec bash -eo pipefail {0} >/dev/null 2>&1"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -102,7 +132,7 @@ jobs:
         with:
           repository: ronhuafeng/kinmesh
           ref: ${{ inputs.source }}
-          token: ${{ secrets.KINMESH_READ || github.token }}
+          token: ${{ secrets.KINMESH_READ }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -453,3 +483,26 @@ jobs:
         run: docker logs t3 2>&1 | tail -50 || true
       - if: always()
         run: docker rm -f kinmesh postgres silo t3 env-a env-b || true
+
+  report:
+    needs: [validate, foundation, chromium]
+    if: always() && needs.validate.result == 'success' && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Report test results without running candidate code
+        env:
+          GH_TOKEN: ${{ secrets.KINMESH_STATUS }}
+          HEAD_SHA: ${{ inputs.head }}
+          FOUNDATION: ${{ needs.foundation.result }}
+          CHROMIUM: ${{ needs.chromium.result }}
+        run: |
+          report() {
+            local state=failure
+            if [[ "$2" == success ]]; then state=success; fi
+            gh api --silent "repos/ronhuafeng/kinmesh/statuses/$HEAD_SHA" \
+              -f context="kinmesh-action/$1" -f state="$state" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          }
+          report foundation "$FOUNDATION"
+          report chromium "$CHROMIUM"
