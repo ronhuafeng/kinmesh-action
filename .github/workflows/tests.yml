@@ -181,13 +181,24 @@ jobs:
         run: |
           test "$(docker exec kinmesh id -u)" != 0
           docker exec kinmesh sh -c 'test ! -e /app/tests && test ! -e /app/.env && test -z "$(find /app/dist -name "*.map" -o -name "*.ts")"'
+      - name: Build the agents' runtime image
+        run: docker build -t kinmesh-t3:ci deploy/t3
       - name: The agents' runtime image runs T3 and its coding agents as a non-root user
+        if: hashFiles('src/server/register.ts') == ''
         run: |
-          docker build -t kinmesh-t3:ci deploy/t3
           docker run --rm kinmesh-t3:ci sh -euc '
             test "$(id -u)" != 0
             node /opt/kinmesh/agents.ts
             t3 --version && pi --version && codex --version && claude --version
+            "$(find /opt/t3/runtime -path "*/bin/cursorsandbox" | head -1)" --help >/dev/null'
+      - name: The agents' runtime image runs T3 and pi, which its policy turns on, as a non-root user
+        if: hashFiles('src/server/register.ts') != ''
+        run: |
+          docker run --rm kinmesh-t3:ci sh -euc '
+            test "$(id -u)" != 0
+            node /opt/kinmesh/agents.ts
+            t3 --version && pi --version
+            t3 policy show | grep -q "providerInstances.pi = .*enabled.:true.* (locked)"
             "$(find /opt/t3/runtime -path "*/bin/cursorsandbox" | head -1)" --help >/dev/null'
       - name: A coding agent upgraded in the home folder stays; one older than the image's is replaced
         run: |
@@ -209,14 +220,31 @@ jobs:
             curl -sf -X POST localhost:3774/projects -H "authorization: Bearer $(cat /tmp/token)" \
               -H "content-type: application/json" -d "{\"directory\":\"ci\",\"title\":\"ci\"}"
             git -C /space/ci log --oneline | grep -q "Start the channel"'
-      - name: The agents' runtime image passes lark-cli's requests to the hub
+      - name: The agents' runtime image starts lark-cli with its conversation's key and passes its requests to the hub, and its pi lists the organization's models
         if: hashFiles('src/server/register.ts') != ''
         run: |
           docker run --rm kinmesh-t3:ci sh -euc '
-            node -e "require(\"http\").createServer((q, r) => r.end(q.url)).listen(3000)" &
-            KINMESH_ORIGIN=http://127.0.0.1:3000 node /opt/kinmesh/feishu-forwarder.ts &
-            for i in $(seq 50); do test "$(curl -s localhost:3775/feishu/x)" = /feishu/x && exit 0; sleep 0.2; done
-            exit 1'
+            node /opt/kinmesh/agents.ts
+            # One a person built into the place of the launcher moves to its own.
+            printf "%s\n" "#!/bin/sh" "echo \$LARKSUITE_CLI_PROXY_KEY \$LARKSUITE_CLI_APP_ID" > ~/.local/bin/lark-cli
+            chmod +x ~/.local/bin/lark-cli
+            node /opt/kinmesh/agents.ts
+            echo ci-space > /tmp/token
+            cat > /tmp/hub.cjs <<"EOF"
+            const model = { id: "ci/model", name: "CI", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 };
+            require("http").createServer((q, r) => {
+              const ours = q.headers.authorization === "Bearer ci-space";
+              if (q.url === "/t3/feishu") return r.end(JSON.stringify(ours ? { key: "ci-key", appId: "cli_ci" } : {}));
+              if (q.url !== "/t3/models") return r.end(q.url);
+              r.end(JSON.stringify({ models: ours ? [model] : [] }));
+            }).listen(3000);
+          EOF
+            node /tmp/hub.cjs &
+            KINMESH_ORIGIN=http://127.0.0.1:3000 KINMESH_SPACE_TOKEN_FILE=/tmp/token node /opt/kinmesh/forwarder.ts &
+            for i in $(seq 50); do test "$(curl -s localhost:3775/feishu/x)" = /feishu/x && break; sleep 0.2; done
+            test "$(curl -s localhost:3775/feishu/x)" = /feishu/x
+            test "$(T3CODE_THREAD_ID=ci lark-cli)" = "ci-key cli_ci"
+            pi --list-models | grep -q "kinmesh *ci/model"'
       - name: A Pi environment reaches no other organization's files or service, nor PostgreSQL or the store, and holds no credential
         if: hashFiles('src/server/register.ts') != ''
         run: |
@@ -375,6 +403,10 @@ jobs:
                 pi: holds("KINMESH_PI_UNITS_KEY"),
                 t3: holds("KINMESH_T3_UNITS_KEY")
               }')" <<<'{ "identity": ["units"], "pi": ["runner", "units"], "t3": ["hub", "units"] }'
+          # A hub being replaced serves until the ingress has let go of it,
+          # and has time left to stop.
+          same "$(of Deployment kinmesh hub '.spec.template.spec | .containers[0].lifecycle.preStop.sleep.seconds as $s
+            | { serves: ($s >= 5), stops: ((.terminationGracePeriodSeconds // 30) - $s >= 20) }')" <<<'{ "serves": true, "stops": true }'
           # What a Pi environment is made from runs nothing itself. Its pod is
           # given its variables, its volume and its own token, and nothing
           # else: no Secret's variables, Service addresses or API token.
@@ -399,7 +431,7 @@ jobs:
           EOF
           # What a T3 is made from, the same way. Its Secret gives the agents'
           # container an operator's model key alone, and the token to the
-          # provisioner's container alone.
+          # provisioner's and the forwarder's containers alone.
           same "$(of Deployment kinmesh unit-t3 '{ replicas: .spec.replicas } + (.spec.template.spec | {
               automountServiceAccountToken, enableServiceLinks,
               given: [(.initContainers + .containers)[] | {name, envFrom,
@@ -416,7 +448,7 @@ jobs:
               { "name": "t3-folders", "envFrom": null, "secrets": [], "token": false },
               { "name": "t3", "envFrom": null, "secrets": [{ "name": "unit-t3", "key": "AGENCY_RELAY_API_KEY", "optional": true }], "token": false },
               { "name": "space", "envFrom": null, "secrets": [], "token": true },
-              { "name": "feishu-forwarder", "envFrom": null, "secrets": [], "token": false }
+              { "name": "forwarder", "envFrom": null, "secrets": [], "token": true }
             ],
             "volumes": [
               { "name": "data", "size": "100Gi", "secret": null, "items": null },
@@ -485,6 +517,26 @@ jobs:
           test "$(jq -r '"authorization: Bearer " + .token' "$RUNNER_TEMP/session-1.json" |
             curl -s -o /dev/null -w '%{http_code}' -X POST -H @- -H 'content-type: application/json' \
               -H 'accept: application/json, text/event-stream' -d '{}' localhost:3773/mcp)" = 401
+      - name: T3 tells a coding agent its thread as a launch names it
+        if: hashFiles('src/server/register.ts') != ''
+        run: |
+          # lark-cli's launcher goes by T3CODE_THREAD_ID, which T3 doesn't
+          # document. A stand-in for a model writes down what pi was told.
+          docker exec -i t3 sh -c 'cat > ~/.pi/agent/extensions/ci.ts' <<'EOF'
+          import { writeFileSync } from 'node:fs';
+          export default (pi) => pi.registerProvider('ci', {
+            baseUrl: 'http://127.0.0.1', apiKey: 'ci', api: 'ci',
+            models: [{ id: 'model', name: 'CI', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }],
+            streamSimple: () => {
+              writeFileSync('/tmp/thread', process.env.T3CODE_THREAD_ID ?? 'none');
+              throw new Error('CI has no model.');
+            },
+          });
+          EOF
+          launched="$(KINMESH_T3_ENDPOINT=http://127.0.0.1:3773/mcp KINMESH_T3_MODEL=ci/model \
+            KINMESH_T3_CREDENTIAL_FILE="$RUNNER_TEMP/session-3.json" node --import tsx scripts/t3-thread.ts)"
+          for _ in $(seq 60); do docker exec t3 test -s /tmp/thread && break; sleep 0.5; done
+          test "$(docker exec t3 cat /tmp/thread)" = "$launched"
       - if: failure()
         run: docker logs t3 2>&1 | tail -50 || true
       - if: always()
