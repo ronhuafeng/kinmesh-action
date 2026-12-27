@@ -64,6 +64,12 @@ jobs:
           node-version: 26
           package-manager-cache: false
       - run: npm ci
+      # The tests' Pi environments are this machine's own SSH server, started
+      # as the user running them (tests/environment-helpers.ts); it looks for
+      # its folder before it starts.
+      - run: |
+          test -x /usr/sbin/sshd || sudo apt-get install -y --no-install-recommends openssh-server
+          sudo mkdir -p /run/sshd
       - id: build
         run: npm run build
       # Each check below runs whatever the others found, so one failure
@@ -111,6 +117,10 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npx playwright install --with-deps chromium
+      # A story's Pi environment, as in foundation.
+      - run: |
+          test -x /usr/sbin/sshd || sudo apt-get install -y --no-install-recommends openssh-server
+          sudo mkdir -p /run/sshd
       - run: npm run build
       - name: Real Chromium against Kinmesh; native T3 DTO cases remain fixtures
         run: npm run test:browser
@@ -245,47 +255,97 @@ jobs:
             test "$(curl -s localhost:3775/feishu/x)" = /feishu/x
             test "$(T3CODE_THREAD_ID=ci lark-cli)" = "ci-key cli_ci"
             pi --list-models | grep -q "kinmesh *ci/model"'
-      - name: A Pi environment reaches no other organization's files or service, nor PostgreSQL or the store, and holds no credential
+      - name: A Pi environment admits only its own token's key, reaches no other organization's files or server, nor PostgreSQL or the store, holds no credential, and keeps its channels and agents apart
         if: hashFiles('src/server/register.ts') != ''
         run: |
+          # This Ubuntu lets only programs it has a profile for make the
+          # namespaces a sandbox is made of.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           # Each on a network of its own, as each pod's policy keeps it, with
-          # only what its Deployment gives it.
+          # only what its Deployment gives it, started as it starts there.
           for org in a b; do
             openssl rand -hex 32 > "$RUNNER_TEMP/token-$org"
             chmod 644 "$RUNNER_TEMP/token-$org"
             docker network create --internal "env-$org"
             docker run -d --name "env-$org" --network "env-$org" \
+              --cap-drop ALL --security-opt no-new-privileges \
+              --security-opt seccomp=deploy/k3s/host/seccomp/kinmesh-pi.json \
+              --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
               -e KINMESH_ENVIRONMENT_HOST=0.0.0.0 \
               -e KINMESH_ENVIRONMENT_TOKEN_FILE=/run/environment/token \
+              -e KINMESH_ENVIRONMENT_SPACE=/space -e KINMESH_ENVIRONMENT_AGENTS=/agents \
               -v "$RUNNER_TEMP/token-$org:/run/environment/token:ro" \
-              kinmesh-t3:ci node /opt/kinmesh/environment.ts
+              kinmesh:ci sh -c 'exec /usr/sbin/sshd -D -e -f "$(node dist/src/inbox/environment.js)"'
           done
-          for org in a b; do
-            for _ in $(seq 50); do docker exec "env-$org" curl -s localhost:3776 >/dev/null && break; sleep 0.2; done
-          done
-          docker exec env-b sh -c 'echo b > /space/b-only'
-          # A command of A's tools, through A's /exec as the runner sends
-          # it: its exit code.
-          in_a() {
-            jq -n --arg command "$1" '{file: "bash", args: ["-c", $command], cwd: "/space"}' |
-              docker exec -i env-a sh -c 'curl -sS -X POST localhost:3776/exec -H "authorization: Bearer $(cat /run/environment/token)" --data-binary @-' |
-              jq -r 'select(has("exitCode")) | .exitCode'
+          # What reaches an environment as the runner does: over SSH, for one
+          # scope, with the keys a token gives and no other host key taken.
+          cat > "$RUNNER_TEMP/reach.mjs" <<'EOF'
+          import { spawnSync } from 'node:child_process';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { environmentKeys } from '/app/dist/src/domain/environment-keys.js';
+          const [host, command, scope] = process.argv.slice(2);
+          const keys = environmentKeys(readFileSync('/token', 'utf8').trim());
+          writeFileSync('/tmp/identity', keys.client.private, { mode: 0o600 });
+          writeFileSync('/tmp/known_hosts', `environment ${keys.host.public}\n`);
+          const done = spawnSync('ssh', ['-F', '/dev/null', '-i', '/tmp/identity', '-p', '2222',
+            '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=5',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=/tmp/known_hosts',
+            '-o', 'HostKeyAlias=environment', '-o', `SetEnv=KINMESH_SCOPE=${scope}`, `node@${host}`, command], { stdio: ['ignore', 'inherit', 'inherit'] });
+          process.exit(done.status ?? 255);
+          EOF
+          # <whose token> <which environment> <command> [<scope>]: the
+          # command's exit code, or 255 when the environment was not reached.
+          asked() {
+            docker run --rm --network "env-$2" \
+              -v "$RUNNER_TEMP/token-$1:/token:ro" -v "$RUNNER_TEMP/reach.mjs:/reach.mjs:ro" \
+              kinmesh:ci node /reach.mjs "env-$2" "$3" "${4-/one}" >&2 && echo 0 || echo $?
           }
+          for org in a b; do
+            for _ in $(seq 50); do test "$(asked "$org" "$org" true 2>/dev/null)" = 0 && break; sleep 0.2; done
+          done
+          test "$(asked b b 'echo b > /space/one/b-only')" = 0
           reaches() { echo "timeout 3 bash -c '</dev/tcp/$1/$2'"; }
           ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-          test "$(in_a "$(reaches 127.0.0.1 3776)")" = 0
-          test "$(in_a 'test ! -e /space/b-only')" = 0
+          test "$(asked a a "$(reaches 127.0.0.1 2222)")" = 0
+          test "$(asked a a 'test ! -e /space/one/b-only')" = 0
           # Unreachable: a command that ran and failed, never no answer.
-          for target in "$(ip env-b) 3776" "$(ip postgres) 5432" "$(ip silo) 9000"; do
-            grep -qxE '[1-9][0-9]*' <<<"$(in_a "$(reaches $target)")"
+          for target in "$(ip env-b) 2222" "$(ip postgres) 5432" "$(ip silo) 9000"; do
+            grep -qxE '[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-4]' <<<"$(asked a a "$(reaches $target)")"
           done
-          # A answers its own token and refuses B's.
-          bearer() { printf 'authorization: Bearer %s\n' "$(cat "$RUNNER_TEMP/token-$1")"; }
-          test "$(bearer a | docker exec -i env-a curl -s -o /dev/null -w '%{http_code}' -H @- localhost:3776/health)" = 200
-          test "$(bearer b | docker exec -i env-a curl -s -o /dev/null -w '%{http_code}' -H @- localhost:3776/health)" = 401
+          # With B's token, A is not reached.
+          test "$(asked b a true)" = 255
+          # A command has none of the server's variables, nor its files.
+          test "$(asked a a 'test -z "${KINMESH_ENVIRONMENT_TOKEN_FILE+set}"')" = 0
+          test "$(asked a a 'test ! -e /run/environment && test ! -e /agents && test ! -e /app')" = 0
+          # An agent has its tools in its other channels, not its home there,
+          # nor their files; another agent has the channel's files alone.
+          ada=11111111-1111-4111-8111-111111111111 bo=22222222-2222-4222-8222-222222222222
+          test "$(asked a a 'mkdir -p ~/.local/bin && printf "#!/bin/sh\nexit 7\n" > ~/.local/bin/seven && chmod +x ~/.local/bin/seven &&
+            echo in > ~/.login && echo in > /space/one/file && echo in > /tmp/passing' "$ada/one")" = 0
+          test "$(asked a a 'test -e ~/.login && test -e /tmp/passing && seven' "$ada/one")" = 7
+          test "$(asked a a 'test ! -e ~/.login && test ! -e /tmp/passing && test "$(ls /space)" = two && seven' "$ada/two")" = 7
+          test "$(asked a a 'test -e /space/one/file && test ! -e ~/.login && test ! -e /tmp/passing && ! command -v seven' "$bo/one")" = 0
+          test "$(asked a a 'test ! -e /space/one/file && test -z "$(ls /space)"' /)" = 0
+          # It changes nothing of the machine's, starts so many processes and
+          # no more, and sees none of another's, their command lines included.
+          test "$(asked a a '! touch /usr/x && ! touch /etc/x && ! touch /x && test "$(bash -c "ulimit -u")" = 1024')" = 0
+          asked a a 'sleep 20; : of-one' "$ada/one" &
+          sleep 3
+          test "$(asked a a 'test "$(cat /proc/[0-9]*/cmdline | tr "\0" "\n" | grep -c "^sleep")" = 0' "$bo/two")" = 0
+          test "$(docker exec env-a sh -c 'cat /proc/[0-9]*/cmdline | tr "\0" "\n" | grep -c "of-one"')" -gt 0
+          wait $!
+          # A scope that is none runs nothing, and without a sandbox there is
+          # no environment.
+          test "$(asked a a true "$ada/../one")" = 1
+          if docker run --rm --cap-drop ALL -v "$RUNNER_TEMP/token-a:/run/environment/token:ro" \
+            -e KINMESH_ENVIRONMENT_TOKEN_FILE=/run/environment/token \
+            -e KINMESH_ENVIRONMENT_SPACE=/space -e KINMESH_ENVIRONMENT_AGENTS=/agents \
+            kinmesh:ci node dist/src/inbox/environment.js; then
+            exit 1
+          fi
           # Whether any of the lines on stdin is in A's environment or files.
           found() {
-            docker exec -i -u 0 env-a sh -c 'patterns="$(cat)"
+            docker exec -i -u 0 --privileged env-a sh -c 'patterns="$(cat)"
               env | grep -qF -e "$patterns" && exit 0
               grep -rlF -e "$patterns" $(ls -d /* | grep -vxE "/(proc|sys|dev)") && exit 0
               exit 1'
@@ -330,7 +390,7 @@ jobs:
             "ingress": [
               { "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kinmesh" } },
                            "podSelector": { "matchLabels": { "app": "runner" } } }],
-                "ports": [{ "port": 3776, "protocol": "TCP" }] }
+                "ports": [{ "port": 2222, "protocol": "TCP" }] }
             ],
             "egress": [
               { "to": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
@@ -421,7 +481,7 @@ jobs:
             "enableServiceLinks": false,
             "given": [
               { "env": [], "envFrom": null },
-              { "env": ["KINMESH_ENVIRONMENT_HOST", "KINMESH_ENVIRONMENT_TOKEN_FILE"], "envFrom": null }
+              { "env": ["KINMESH_ENVIRONMENT_HOST", "KINMESH_ENVIRONMENT_TOKEN_FILE", "KINMESH_ENVIRONMENT_SPACE", "KINMESH_ENVIRONMENT_AGENTS"], "envFrom": null }
             ],
             "volumes": [
               { "name": "data", "size": "20Gi", "secret": null, "items": null },
@@ -466,10 +526,8 @@ jobs:
           EOF
           images() { of Deployment kinmesh "$1" '.spec.template.spec | [(.initContainers // []) + .containers | .[].image] | unique'; }
           image() { sed -n "s/^$1=//p" deploy/k3s/config.env | jq -R '[.]'; }
-          for name in unit-pi-environment unit-t3; do
-            same "$(images "$name")" <<<"$(image KINMESH_T3_IMAGE)"
-          done
-          for name in hub runner; do
+          same "$(images unit-t3)" <<<"$(image KINMESH_T3_IMAGE)"
+          for name in hub runner unit-pi-environment; do
             same "$(images "$name")" <<<"$(image KINMESH_IMAGE)"
           done
           # The units process keeps the units' image on the node too.
