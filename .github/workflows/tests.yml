@@ -64,12 +64,6 @@ jobs:
           node-version: 26
           package-manager-cache: false
       - run: npm ci
-      # The tests' Pi environments are this machine's own SSH server, started
-      # as the user running them (tests/environment-helpers.ts); it looks for
-      # its folder before it starts.
-      - run: |
-          test -x /usr/sbin/sshd || sudo apt-get install -y --no-install-recommends openssh-server
-          sudo mkdir -p /run/sshd
       - id: build
         run: npm run build
       # Each check below runs whatever the others found, so one failure
@@ -87,9 +81,6 @@ jobs:
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
       - run: npm run format:check
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
-      - name: Unit, persistence and HTTP tests
-        run: npm test
-        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
       - name: Generated migration drift
         run: |
           npm run db:generate
@@ -100,9 +91,46 @@ jobs:
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
       - run: npm audit --omit=dev
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+  tests:
+    needs: validate
+    runs-on: ubuntu-24.04
+    # Unit, persistence and HTTP tests, each file in one of the parts.
+    strategy:
+      # What one part finds never hides what another does.
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ronhuafeng/kinmesh
+          ref: ${{ inputs.source }}
+          token: ${{ secrets.KINMESH_READ }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci
+      # The tests' Pi environments are this machine's own SSH server, started
+      # as the user running them (tests/environment-helpers.ts); it looks for
+      # its folder before it starts.
+      - run: |
+          test -x /usr/sbin/sshd || sudo apt-get install -y --no-install-recommends openssh-server
+          sudo mkdir -p /run/sshd
+      - run: npm run build
+      - name: Unit, persistence and HTTP tests
+        run: node --import tsx tests/run.ts --test-shard=${{ matrix.part }}/2 tests/*.test.ts
   chromium:
     needs: validate
     runs-on: ubuntu-24.04
+    # The stories, each file in one of the parts.
+    strategy:
+      # What one part finds never hides what another does.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,7 +151,7 @@ jobs:
           sudo mkdir -p /run/sshd
       - run: npm run build
       - name: Real Chromium against Kinmesh; native T3 DTO cases remain fixtures
-        run: npm run test:browser
+        run: npm run test:browser -- --shard=${{ matrix.part }}/3
   image:
     needs: validate
     runs-on: ubuntu-24.04
@@ -542,7 +570,7 @@ jobs:
         run: docker rm -f kinmesh postgres silo t3 env-a env-b || true
 
   report:
-    needs: [validate, foundation, chromium]
+    needs: [validate, foundation, tests, chromium]
     if: always() && needs.validate.result == 'success' && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -551,7 +579,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.KINMESH_STATUS }}
           HEAD_SHA: ${{ inputs.head }}
-          FOUNDATION: ${{ needs.foundation.result }}
+          # The status `foundation` is the checks and every part of the tests.
+          FOUNDATION: ${{ needs.tests.result == 'success' && needs.foundation.result || needs.tests.result }}
           CHROMIUM: ${{ needs.chromium.result }}
         run: |
           report() {
